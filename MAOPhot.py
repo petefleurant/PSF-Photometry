@@ -3504,10 +3504,17 @@ class MyGUI:
     # This is callback after Photometry__>Get Comparison Stars is clicked
     # 
     #
-    #  APASS DR9 uses designation with 'B" (e.g., 123B_2)  mag 12.3
-    #  APASS DR10 uses designation with 'A" (e.g., 123A_2)
+    #  APASS DR9 uses designation with 'B" (e.g., 123B_2)  V mag 12.3
+    #  APASS DR10 uses designation with 'A" (e.g., 123A_2) V mag 12.3
     #  APASS DR11 uses designation with 'C" (e.g., 123C_2)
-    # 
+    #
+    #  APASS DR9/DR10 labels are built from the Johnson V magnitude, whatever
+    #  the image filter, so a label (e.g. the check star) names the SAME
+    #  physical star in B, V, SR, SI (and R, I for DR10) images. Stars with
+    #  no V magnitude get no label and are not used as comp/check stars.
+    #  See assign_stable_catalog_labels for how the _N suffixes are kept
+    #  the same from image to image.
+    #
     #
     ########################################################################################
     
@@ -3572,6 +3579,16 @@ class MyGUI:
             # in any of its detections and exclude every detection of that star.
             #
             saturated_comp_labels = set()  # raw match_label strings, e.g. "102"
+            #
+            # Low SNR is treated the same way, per physical (catalog) star: if
+            # ANY detection matched to a catalog star is below min_snr, every
+            # detection of that star is excluded. A second, fainter detection
+            # inside the matching radius means a split PSF fit or a blended
+            # neighbour, so the brighter detection's flux is not trustworthy
+            # either. (Previously only the faint detection was dropped and the
+            # star stayed usable, although the console said "skipping".)
+            #
+            low_snr_comp_labels = set()    # raw match_label strings
               
 
             frame_center_coordinates = SkyCoord(ra=frame_center.ra, dec=frame_center.dec)
@@ -3660,16 +3677,32 @@ class MyGUI:
                     dec_column_name = "DEJ2000"
                     # II/336/apass9 has Johnson B, V and Sloan g', r', i'
                     # (columns Bmag, e_Bmag, Vmag, e_Vmag, r'mag, e_r'mag, ...).
+                    # AAVSO filter codes map to DR9 columns as follows (the
+                    # same convention VPhot uses):
+                    #   B  -> Bmag      (Johnson B)
+                    #   V  -> Vmag      (Johnson V)
+                    #   SR -> r'mag     (Sloan r')
+                    #   SI -> i'mag     (Sloan i')
                     # Sloan r', i' are NOT Cousins R, I, so R and I are not
                     # taken from DR9.
-                    if self.filter not in ("B", "V"):
+                    apass_dr9_mag_columns = {"B": "Bmag", "V": "Vmag",
+                                             "SR": "r'mag", "SI": "i'mag"}
+                    dr9_filter = str(self.filter).strip().upper()
+                    if dr9_filter not in apass_dr9_mag_columns:
                         self.console_msg(
-                            "APASS DR9 has no Cousins " + self.filter + " magnitudes (only Sloan r', i'); " +
+                            "APASS DR9 has no " + self.filter + " magnitudes (only B, V, and Sloan SR (r'), SI (i')); " +
                             "use the AAVSO catalog for " + self.filter + ".", level=logging.ERROR)
                         self.console_msg("Ready")
                         return
-                    mag_column_name = self.filter + "mag"   # "Bmag" or "Vmag"
-                    catalog_columns = ["RAJ2000", "DEJ2000", "Bmag", "e_Bmag", "Vmag", "e_Vmag"]
+                    mag_column_name = apass_dr9_mag_columns[dr9_filter]   # e.g. "Vmag" or "i'mag"
+                    catalog_columns = ["RAJ2000", "DEJ2000", mag_column_name, "e_" + mag_column_name]
+                    # Vmag is always fetched: the labels are built from V for
+                    # every filter (see assign_stable_catalog_labels).
+                    if "Vmag" not in catalog_columns:
+                        catalog_columns.append("Vmag")
+                    if dr9_filter in ("SR", "SI"):
+                        self.console_msg("APASS DR9: filter " + self.filter + " mapped to Sloan " +
+                                         mag_column_name[:-3] + " (" + mag_column_name + ")")
                     using_apass_dr9 = True
     
                 elif catalog_selection == "URAT1":
@@ -3738,6 +3771,32 @@ class MyGUI:
                         " (" + self.filter + " magnitude uncertainties).", level=logging.ERROR)
                     self.console_msg("Ready")
                     return
+
+                # APASS DR9: labels come from the V magnitude, so a star with no
+                # Vmag cannot be labeled and is not used as a comp/check star.
+                # Labels are assigned HERE, before stars without a magnitude in
+                # the image filter are dropped below, so the label set (and the
+                # _N numbering) does not depend on the filter.
+                if using_apass_dr9:
+                    if "Vmag" not in comparison_stars.colnames:
+                        self.console_msg(
+                            "Catalog " + self.catalog_stringvar.get() +
+                            " did not return Vmag; cannot build V-based labels.", level=logging.ERROR)
+                        self.console_msg("Ready")
+                        return
+                    v_values = comparison_stars["Vmag"]
+                    no_v = np.ma.getmaskarray(v_values) | \
+                           ~np.isfinite(np.asarray(np.ma.filled(v_values, np.nan), dtype=float))
+                    if no_v.any():
+                        self.console_msg(
+                            "Catalog " + self.catalog_stringvar.get() + ": " + str(int(no_v.sum())) + " of " +
+                            str(len(comparison_stars)) + " stars have no V mag; not used as comp stars.")
+                        comparison_stars = comparison_stars[~no_v]
+                    comparison_stars["MAOPhot_label"] = self.assign_stable_catalog_labels(
+                        "APASS DR9", "B",
+                        np.asarray(comparison_stars[ra_column_name], dtype=float),
+                        np.asarray(comparison_stars[dec_column_name], dtype=float),
+                        np.asarray(np.ma.filled(comparison_stars["Vmag"], np.nan), dtype=float))
 
                 # Drop catalog stars with no usable magnitude or uncertainty
                 # (masked or NaN; e.g. Bmag/e_Bmag are nullable in APASS DR9).
@@ -3817,8 +3876,9 @@ class MyGUI:
                     match_id = "RA" + format(comparison_stars[match_index][ra_column_name], '.2f') +\
                                      "+" + \
                                     "DE" + format(comparison_stars[match_index][dec_column_name], '.2f')
-                    # Create a label similar to APASS' 
-                    match_label = format(comparison_stars[match_index][mag_column_name] * 10, '3.0f') + "B"
+                    # V-based label, unique and the same in every filter,
+                    # e.g. "121B" or "121B_1" (see assign_stable_catalog_labels)
+                    match_label = str(comparison_stars[match_index]["MAOPhot_label"])
 
                     match_ra = comparison_stars[match_index][ra_column_name]
                     match_dec = comparison_stars[match_index][dec_column_name]
@@ -3845,10 +3905,12 @@ class MyGUI:
                     # ADU of this matched star (see linearity_limit above).
                     comp_peak_adu = self.get_star_peak_adu(row["x_fit"], row["y_fit"])
                     if comp_snr < min_snr:
-                        self.console_msg("Comp star: " + str(match_label) + 
-                                        " SNR too low " + 
-                                        " (" + format(comp_snr, '.1f') + 
-                                        " < " + str(min_snr) + "); skipping")
+                        if str(match_label) not in low_snr_comp_labels:
+                            self.console_msg(("Check star: " if match_is_check else "Comp star: ") + str(match_label) +
+                                            " SNR too low " + 
+                                            " (" + format(comp_snr, '.1f') + 
+                                            " < " + str(min_snr) + "); excluding all detections of this star")
+                        low_snr_comp_labels.add(str(match_label))
                         #Here if low snr
                         self.results_tab_df.loc[index, "match_id"] = ""
                         self.results_tab_df.loc[index, "label"] = __empty_cell__ # prevent nan
@@ -3876,9 +3938,9 @@ class MyGUI:
                         self.results_tab_df.loc[index, "match_mag"] = ""
                         self.results_tab_df.loc[index, "check_star"] = False # all values in this column must be of boolean 
                     else:
-                        #If this catalog star was found saturated in ANY of its
-                        #detections, do not use this (sub-limit sibling) detection.
-                        if str(match_label) in saturated_comp_labels:
+                        #If this catalog star was found saturated or low SNR in ANY
+                        #of its detections, do not use this (sibling) detection.
+                        if str(match_label) in saturated_comp_labels or str(match_label) in low_snr_comp_labels:
                             self.results_tab_df.loc[index, "match_id"] = ""
                             self.results_tab_df.loc[index, "label"] = __empty_cell__ # prevent nan
                             self.results_tab_df.loc[index, "match_ra"] = ""
@@ -3893,8 +3955,21 @@ class MyGUI:
                             if not already_gotten.empty:
                                 # Here if we already got this comp star 
                                 # Choose the entry with the lowest qfit (Quality of Fit Score)
-                                if already_gotten['qfit'].iloc[0] < self.results_tab_df.iloc[index]['qfit']:
-                                    # The the new match is NOT a better fit. ignore it
+                                if already_gotten['qfit'].iloc[0] < self.results_tab_df.loc[index, 'qfit']:
+                                    # The new match is NOT a better fit; ignore it.
+                                    # Blank this row explicitly. A row left with
+                                    # label NaN is skipped by the VSX matching and
+                                    # deleted by the dropna(subset=['label'])
+                                    # clean-up below, which can silently lose a
+                                    # real star (e.g. the target lying within the
+                                    # matching radius of a neighbouring comp).
+                                    self.results_tab_df.loc[index, "match_id"] = ""
+                                    self.results_tab_df.loc[index, "label"] = __empty_cell__
+                                    self.results_tab_df.loc[index, "match_ra"] = ""
+                                    self.results_tab_df.loc[index, "match_dec"] = ""
+                                    self.results_tab_df.loc[index, "match_mag"] = ""
+                                    self.results_tab_df.loc[index, "match_mag_error"] = ""
+                                    self.results_tab_df.loc[index, "check_star"] = False
                                     continue
                                 else:
                                     # The new match IS a better fit, move the label to it
@@ -3938,12 +4013,14 @@ class MyGUI:
             # case where a sub-limit sibling detection was labeled BEFORE the
             # saturated core detection was processed.
             #
-            if saturated_comp_labels and "label" in self.results_tab_df:
-                for _sat_label in saturated_comp_labels:
+            if (saturated_comp_labels or low_snr_comp_labels) and "label" in self.results_tab_df:
+                _excluded = [(l, "saturated") for l in sorted(saturated_comp_labels)] + \
+                            [(l, "low SNR") for l in sorted(low_snr_comp_labels - saturated_comp_labels)]
+                for _sat_label, _why in _excluded:
                     _sat_mask = self.results_tab_df["label"] == (__label_prefix__ + str(_sat_label))
                     if _sat_mask.any():
                         self.console_msg("Comp/Check star: " + str(_sat_label) +
-                                        " removing surviving (split) detection of saturated star from ensemble",
+                                        " removing surviving (split) detection of " + _why + " star from ensemble",
                                         level=logging.WARNING)
                         self.results_tab_df.loc[_sat_mask, "match_id"] = ""
                         self.results_tab_df.loc[_sat_mask, "label"] = __empty_cell__
@@ -3975,16 +4052,39 @@ class MyGUI:
                     "Found " + str(len(vsx_stars)) + " VSX sources in the field. Matching...")
                 catalog_vsx = SkyCoord(
                     vsx_stars["RAJ2000"], vsx_stars["DEJ2000"])
+
+                # The user's target is assigned to the detection CLOSEST to its
+                # VSX position (not the best-qfit one inside the matching radius,
+                # which could be a neighbour star).
+                target_vsx_index = None   # results_tab_df index of the target detection
+                target_vsx_row = None     # row number of the target in vsx_stars
+                if object_name_exist:
+                    _vsx_names = np.array([str(n).strip() for n in vsx_stars["Name"]])
+                    _hits = np.flatnonzero(_vsx_names == object_name)
+                    if len(_hits) > 0:
+                        target_vsx_row = int(_hits[0])
+                        _all_detections = SkyCoord(ra=self.results_tab_df["ra_fit"].to_numpy(dtype=float) * u.deg,
+                                                   dec=self.results_tab_df["dec_fit"].to_numpy(dtype=float) * u.deg)
+                        _target_separations = _all_detections.separation(catalog_vsx[target_vsx_row])
+                        _closest = int(np.argmin(_target_separations.deg))
+                        if _target_separations[_closest] < (matching_radius * u.deg):
+                            target_vsx_index = self.results_tab_df.index[_closest]
+
                 for index, row in self.results_tab_df.iterrows():
-                    # First check if this entry is a comp star. Comp stars have higher 
-                    # priority over any vsx names ( a comp could also be a GAIA entry ).
-                    # So ignore any vsx matching to a comp star entry
-                    if self.results_tab_df.loc[index, "label"] != __empty_cell__:
-                        continue
+                    # Comp stars have higher priority over any vsx names (a comp
+                    # could also be a GAIA entry), so a VSX match on a comp star
+                    # entry is ignored -- EXCEPT for the user's target (Object
+                    # Name). With full-sky catalogs (APASS DR9/DR10, Gaia) the
+                    # target is itself a catalog star and gets a comp label; a
+                    # variable must never be used as a comp, so the target wins
+                    # and the comp label is released (see below).
+                    is_comp_row = self.results_tab_df.loc[index, "label"] != __empty_cell__
                     photometry_star_coordinates = SkyCoord(
                         ra=row["ra_fit"] * u.deg, dec=row["dec_fit"] * u.deg)
                     match_index, d2d_match, d3d_match = photometry_star_coordinates.match_to_catalog_sky(
                         catalog_vsx)
+                    if index == target_vsx_index:
+                        match_index = target_vsx_row   # this detection IS the target
                   
                     match_id = vsx_stars[match_index]["Name"]
                     match_ra = vsx_stars[match_index]["RAJ2000"]
@@ -3994,6 +4094,19 @@ class MyGUI:
                     alpha_delta = match_coordinates.to_string("hmsdms", precision=2).split()
 
                     separation = photometry_star_coordinates.separation(match_coordinates)
+
+                    if object_name_exist and str(match_id).strip() == object_name and index != target_vsx_index:
+                        # Nearest VSX entry is the target, but another detection is
+                        # closer to the target: this one is a neighbour or a split
+                        # sibling, not the target.
+                        if not is_comp_row:
+                            self.results_tab_df.loc[index, "vsx_id"] = __empty_cell__
+                        continue
+
+                    if is_comp_row:
+                        if index != target_vsx_index:
+                            continue  # comp star keeps priority over a VSX name
+                        self.release_comp_label_for_target(index, object_name)
                     
                     if separation < (matching_radius * u.deg):
                         # Saturation is a property of the physical star. Every
@@ -4024,18 +4137,19 @@ class MyGUI:
                             if not already_gotten.empty:
                                 # Here if we already got this vsx
                                 # Choose the entry with the lowest qfit (Quality of Fit Score)
-                                if already_gotten['qfit'].iloc[0] < self.results_tab_df.iloc[index]['qfit']:
-                                    # The the new match is NOT a better fit. ignore it
+                                if already_gotten['qfit'].iloc[0] < self.results_tab_df.loc[index, 'qfit']:
+                                    # The new match is NOT a better fit; ignore it
+                                    self.results_tab_df.loc[index, "vsx_id"] = __empty_cell__
                                     continue
                                 else:
-                                    # The new match IS a better fit, move the label to it
-                                    # Erase the old
-                                    self.results_tab_df.loc[already_gotten.index, "match_id"] = ""
-                                    self.results_tab_df.loc[already_gotten.index, "label"] = __empty_cell__ 
-                                    self.results_tab_df.loc[already_gotten.index, "match_ra"] = ""
-                                    self.results_tab_df.loc[already_gotten.index, "match_dec"] = ""
-                                    self.results_tab_df.loc[already_gotten.index, "match_mag"] = ""
-                                    self.results_tab_df.loc[already_gotten.index, "check_star"] = False 
+                                    # The new match IS a better fit, move the VSX id to it.
+                                    # Erase the VSX id from the old row (previously only its
+                                    # comp fields were erased, so two rows kept the same
+                                    # vsx_id and reports used whichever came first).
+                                    self.results_tab_df.loc[already_gotten.index, "vsx_id"] = __empty_cell__
+                                    self.results_tab_df.loc[already_gotten.index, "RAJ2000"] = np.nan
+                                    self.results_tab_df.loc[already_gotten.index, "DEJ2000"] = np.nan
+                                    self.results_tab_df.loc[already_gotten.index, "separation"] = np.nan
 
                         # Found a match within matching_radius
                         self.results_tab_df.loc[index, "vsx_id"] = str(match_id)
@@ -4068,11 +4182,27 @@ class MyGUI:
             object_delta_exist =  object_delta != None and len(object_delta) > 0
             if object_name_exist and object_alpha_exist and object_delta_exist and not found_user_object:
                 user_object = SkyCoord(object_alpha, object_delta, frame='icrs')
-                for index, row in self.results_tab_df.iterrows():
-                    photometry_star_coordinates = SkyCoord(ra=row["ra_fit"] * u.deg, dec=row["dec_fit"] * u.deg, frame='icrs')
-                    separation = photometry_star_coordinates.separation(user_object)
+                # Use the detection CLOSEST to (alpha, delta). Taking the first
+                # one inside the matching radius could pick a neighbour star.
+                all_detections = SkyCoord(ra=self.results_tab_df["ra_fit"].to_numpy(dtype=float) * u.deg,
+                                          dec=self.results_tab_df["dec_fit"].to_numpy(dtype=float) * u.deg,
+                                          frame='icrs')
+                alpha_delta_separations = all_detections.separation(user_object)
+                closest_position = int(np.argmin(alpha_delta_separations.deg))
+                closest_index = self.results_tab_df.index[closest_position]
+                for index, row in self.results_tab_df.loc[[closest_index]].iterrows():
+                    separation = alpha_delta_separations[closest_position]
                     if separation < (matching_radius * u.deg):
                         # We found it 
+                        if self.results_tab_df.loc[index, "label"] != __empty_cell__:
+                            self.release_comp_label_for_target(index, object_name)
+                        if "vsx_id" in self.results_tab_df:
+                            # This detection may carry a neighbour's VSX id; the target wins.
+                            _old_vsx = str(self.results_tab_df.loc[index, "vsx_id"])
+                            if _old_vsx not in (__empty_cell__, "nan", object_name):
+                                self.console_msg("VSX source: " + _old_vsx + " replaced by target " +
+                                                 object_name + " (closest detection to α/δ)",
+                                                 level=logging.WARNING)
                         self.results_tab_df.loc[index, "vsx_id"] = object_name
                         self.results_tab_df.loc[index, "RAJ2000"] = user_object.ra.deg
                         self.results_tab_df.loc[index, "DEJ2000"] = user_object.dec.deg
@@ -4130,7 +4260,7 @@ class MyGUI:
                 for comp in comp_stars_found:
                     (label, ischeck, qfit) = comp
                     #Skip stars that were excluded for saturation
-                    if str(label) in saturated_comp_labels:
+                    if str(label) in saturated_comp_labels or str(label) in low_snr_comp_labels:
                         continue
                     found_check |= ischeck == True
                     comp_list += str(label) + " (" + format(qfit, '0.4f') + "); " 
@@ -4151,6 +4281,132 @@ class MyGUI:
             self.error_raised = True
             exc_type, exc_obj, exc_tb = sys.exc_info()
             self.console_msg("Exception at line no: " + str(exc_tb.tb_lineno)  + " " + str(e), level=logging.ERROR)
+
+    ############################################################################################
+    #
+    # release_comp_label_for_target
+    #
+    # The user's target (Object Name) can coincide with a catalog comp star,
+    # e.g. with APASS DR9/DR10 or Gaia, where every field star is in the
+    # catalog. A variable must not be used as a comp or check star, so the
+    # target takes the row and the comp label is removed from it.
+    #
+    ############################################################################################
+
+    def release_comp_label_for_target(self, index, target_name):
+        comp_label = str(self.results_tab_df.loc[index, "label"])
+        if comp_label.startswith(__label_prefix__):
+            comp_label = comp_label[len(__label_prefix__):]
+        self.console_msg("Comp/Check star: " + comp_label + " is the target " + target_name +
+                         "; removed from comparison stars", level=logging.WARNING)
+        self.results_tab_df.loc[index, "match_id"] = ""
+        self.results_tab_df.loc[index, "label"] = __empty_cell__
+        self.results_tab_df.loc[index, "match_ra"] = ""
+        self.results_tab_df.loc[index, "match_dec"] = ""
+        self.results_tab_df.loc[index, "match_mag"] = ""
+        self.results_tab_df.loc[index, "match_mag_error"] = ""
+        self.results_tab_df.loc[index, "check_star"] = False
+
+    ############################################################################################
+    #
+    # assign_stable_catalog_labels
+    #
+    # Build APASS DR9/DR10 comp labels from the Johnson V magnitude, e.g.
+    # V = 12.07 -> "121B" (DR9) or "121A" (DR10), and make them unique with
+    # _1, _2, ... for stars of the same V.
+    #
+    # Requirement: a label must name the SAME physical star in every image
+    # (B, V, SR, SI, ...), so a check star or comp entered once in Settings
+    # works for every filter. Using V for the base alone is not enough: the
+    # catalog query is centered on each image's own plate solution, so two
+    # images of the same field return slightly different star sets (stars
+    # near the edge of the cone come and go), and numbering same-V stars in
+    # RA order within each query could give "121B_1" to different stars.
+    #
+    # So the labels are remembered in a small CSV next to the images
+    # ("MAOPhot_APASS_DR9_labels.csv" / "MAOPhot_APASS_DR10_labels.csv";
+    # columns label, ra, dec, vmag). A star whose catalog position matches a
+    # remembered entry (within 1 arcsec) gets the remembered label; a new
+    # star gets the first free label for its V (base, base_1, base_2, ...),
+    # new stars numbered in (V label, RA) order. Delete the file to start
+    # the numbering over.
+    #
+    # Returns a list of label strings, one per input star (same order).
+    #
+    ############################################################################################
+
+    def assign_stable_catalog_labels(self, catalog_name, suffix_letter, ra_deg, dec_deg, v_mag):
+        ra_deg = np.asarray(ra_deg, dtype=float)
+        dec_deg = np.asarray(dec_deg, dtype=float)
+        v_mag = np.asarray(v_mag, dtype=float)
+        n_stars = len(ra_deg)
+        bases = [str(int(round(v * 10))) + suffix_letter for v in v_mag]
+        labels = [None] * n_stars
+
+        image_dir = os.path.dirname(self.image_file) if self.image_file else ""
+        if not image_dir:
+            image_dir = os.getcwd()
+        label_file = os.path.join(image_dir, "MAOPhot_" + catalog_name.replace(" ", "_") + "_labels.csv")
+
+        # Load the remembered labels, if any
+        known = pd.DataFrame({"label": pd.Series(dtype=str), "ra": pd.Series(dtype=float),
+                              "dec": pd.Series(dtype=float), "vmag": pd.Series(dtype=float)})
+        if os.path.isfile(label_file):
+            try:
+                _known = pd.read_csv(label_file, dtype={"label": str})
+                if not {"label", "ra", "dec"}.issubset(_known.columns):
+                    raise ValueError("missing label/ra/dec columns")
+                _known["ra"] = pd.to_numeric(_known["ra"], errors="coerce")
+                _known["dec"] = pd.to_numeric(_known["dec"], errors="coerce")
+                known = _known.dropna(subset=["label", "ra", "dec"]).reset_index(drop=True)
+            except Exception as e:
+                self.console_msg(catalog_name + " label file " + label_file + " not readable (" + str(e) +
+                                 "); labels will be renumbered", level=logging.WARNING)
+
+        used_labels = set(known["label"].astype(str))
+
+        # Stars already labeled in an earlier image keep their label
+        reused = 0
+        if len(known) > 0 and n_stars > 0:
+            known_coords = SkyCoord(known["ra"].to_numpy(dtype=float) * u.deg,
+                                    known["dec"].to_numpy(dtype=float) * u.deg)
+            query_coords = SkyCoord(ra_deg * u.deg, dec_deg * u.deg)
+            match_idx, match_sep, _ = query_coords.match_to_catalog_sky(known_coords)
+            taken = set()
+            for i in np.argsort(match_sep.arcsec):   # nearest claims first
+                k = int(match_idx[i])
+                if match_sep[i].arcsec < 1.0 and k not in taken:
+                    labels[i] = str(known.loc[k, "label"])
+                    taken.add(k)
+                    reused += 1
+
+        # New stars: first free label for their V, in (V label, RA) order
+        new_stars = [i for i in range(n_stars) if labels[i] is None]
+        new_stars.sort(key=lambda i: (bases[i], ra_deg[i], dec_deg[i]))
+        for i in new_stars:
+            label = bases[i]
+            suffix = 0
+            while label in used_labels:
+                suffix += 1
+                label = bases[i] + "_" + str(suffix)
+            labels[i] = label
+            used_labels.add(label)
+
+        if new_stars:
+            new_rows = pd.DataFrame({"label": [labels[i] for i in new_stars],
+                                     "ra": ra_deg[new_stars],
+                                     "dec": dec_deg[new_stars],
+                                     "vmag": v_mag[new_stars]})
+            known = new_rows if len(known) == 0 else pd.concat([known, new_rows], ignore_index=True)
+            try:
+                known.to_csv(label_file, index=False)
+            except Exception as e:
+                self.console_msg("Could not save " + catalog_name + " label file " + label_file + ": " + str(e) +
+                                 "; labels may differ between images", level=logging.WARNING)
+
+        self.console_msg(catalog_name + " labels (from V mag): " + str(reused) + " reused, " +
+                         str(len(new_stars)) + " new; label file " + label_file)
+        return labels
 
     ############################################################################################
     #
@@ -5546,7 +5802,30 @@ class MyGUI:
 
     def APASS_DR10_get_comparison_stars(self, frame_center, filter='V', field_of_view=2, maglimit=20):
         try:
-           
+            #
+            # AAVSO filter code -> (magnitude column, error column) in result_df
+            # after the renaming below. SR and SI are the Sloan r', i' columns
+            # used directly (same convention VPhot uses); R and I are Cousins
+            # Rc, Ic derived from V, sr, si (formula below).
+            #
+            dr10_filter_columns = {
+                'B'  : ('B',  'B_e'),
+                'V'  : ('V',  'V_e'),
+                'R'  : ('R',  'R_e'),
+                'I'  : ('I',  'I_e'),
+                'SR' : ('sr', 'sr_e'),
+                'SI' : ('si', 'si_e'),
+            }
+            filter = str(filter).strip().upper()
+            if filter not in dr10_filter_columns:
+                self.console_msg("APASS DR10: no magnitudes for filter " + filter +
+                                 " (supported: B, V, R, I, SR, SI)", level=logging.ERROR)
+                return -1
+            mag_col, mag_err_col = dr10_filter_columns[filter]
+            if filter in ('SR', 'SI'):
+                self.console_msg("APASS DR10: filter " + filter + " mapped to Sloan " +
+                                 ("r'" if filter == 'SR' else "i'"))
+
             ra = frame_center.ra
             dec = frame_center.dec
 
@@ -5635,6 +5914,7 @@ class MyGUI:
                 'Sloan_r (SR)' : 'sr',
                 'Sloan_i (SI)' : 'si',
                 'Verr' : 'V_e',
+                'Berr' : 'B_e',
                 'SRerr' : 'sr_e',
                 'SIerr' : 'si_e'
             }
@@ -5649,6 +5929,23 @@ class MyGUI:
 
             # rename using the renaming_list
             result_df = result_df.rename(columns=renaming_list)
+
+            # Labels come from Johnson V (e.g. V = 13.2 -> "132A"), so a star
+            # with no V cannot be labeled and is not used as a comp/check star.
+            # Labels are assigned HERE, before the filter-specific drops below,
+            # so the label set (and the _N numbering) does not depend on the
+            # filter (see assign_stable_catalog_labels).
+            result_df['V'] = pd.to_numeric(result_df['V'], errors='coerce')
+            no_v = result_df['V'].isna() | (result_df['V'] < 0)
+            if no_v.any():
+                self.console_msg("Catalog APASS DR10: " + str(int(no_v.sum())) + " of " +
+                                 str(len(result_df)) + " stars have no V mag; not used as comp stars.")
+                result_df = result_df[~no_v].copy()
+            result_df["Label"] = self.assign_stable_catalog_labels(
+                "APASS DR10", "A",
+                pd.to_numeric(result_df['RA'], errors='coerce').to_numpy(dtype=float),
+                pd.to_numeric(result_df['Dec'], errors='coerce').to_numpy(dtype=float),
+                result_df['V'].to_numpy(dtype=float))
 
             if filter == 'I' or filter == 'R':
                 #we need to convert 
@@ -5689,29 +5986,25 @@ class MyGUI:
                 result_df['I'] = result_df.apply(lambda row: calc_I(row['R'], row['sr'], row['si']), axis=1)
                 result_df["I_e"] = result_df.apply(lambda row: calc_I_e(row['R_e'], row['sr_e'], row['si_e']), axis=1)
 
+            elif filter == 'SI' or filter == 'SR':
+                # Sloan r' or i' used directly. V is still required because
+                # the Label is derived from V.
+                result_df = result_df.dropna(subset=['V', mag_col])
+                result_df = result_df.drop(result_df[result_df[mag_col] < 0].index)
+
             else:
                 # Here if V or B so Drop NaN's for these irst get rid of any NaN in 'V' column
                 result_df = result_df.dropna(subset=['V', 'B'])
 
+            # A comp star needs both a magnitude and an uncertainty in the
+            # selected filter (get_comparison_stars reads 'Mag' and 'Mag Error').
+            result_df = result_df.dropna(subset=[mag_col, mag_err_col])
+            result_df['Mag Error'] = result_df[mag_err_col]
 
-            # Add the Label column E.g., Vmag = 13.2, then Label is 132A
 
-            result_df["Label"] = result_df['V'].apply(lambda x: str(int(round(x * 10.0, 0)))+'A')
-
-            # Rename the filter of interest (filter) to just Mag
-            result_df = result_df.rename(columns={filter : 'Mag'})
-
-            # Now append any duplicate labels with _N, where N is the nth duplicate
-
-            # Identify duplicates and create a counter
-            result_df['dup_count'] = result_df.groupby('Label').cumcount()
-
-            # Append counter only to duplicates
-            result_df['Label'] = result_df.apply(lambda x: f"{x['Label']}_{x['dup_count']}" if x['dup_count'] > 0 else x['Label'], axis=1)
-
-            # Drop the helper column
-            result_df.drop(columns=['dup_count'], inplace=True)
-
+            # Copy the filter of interest to the Mag column
+            # (the V-based "Label" column was assigned above)
+            result_df['Mag'] = result_df[mag_col]
 
             #Add the "Check Star" column where it is set to True if it is the user's check star
             check_star_to_use = self.object_kref_entry.get().strip()
@@ -5724,6 +6017,7 @@ class MyGUI:
             self.error_raised = True
             exc_type, exc_obj, exc_tb = sys.exc_info()
             self.console_msg("Exception at line no: " + str(exc_tb.tb_lineno)  + " " + str(e), level=logging.ERROR)
+            return -1   # caller treats an int as failure
 
     #####################################################################################
     #
@@ -5910,9 +6204,15 @@ class MyGUI:
                                  " not found in table; select another check star", level=logging.ERROR)
                 measured_labels = self.results_tab_df_color["label"].dropna().astype(str)
                 measured_labels = measured_labels[measured_labels.str.startswith(__label_prefix__)]
-                list_good_comps = ", ".join(
-                    sorted(set(label[len(__label_prefix__):] for label in measured_labels)))
-                self.console_msg("Pick from following: " + list_good_comps)
+                good_comps = sorted(set(label[len(__label_prefix__):] for label in measured_labels))
+                self.console_msg("Pick from following: " + ", ".join(good_comps))
+                # APASS DR9/DR10 labels are V magnitudes; stars of the same V magnitude
+                # are numbered _1, _2, ... so the intended star may carry a suffix.
+                _base = check_star_name.split("_")[0]
+                _same_mag = [c for c in good_comps if c.split("_")[0] == _base]
+                if _same_mag:
+                    self.console_msg("Same-magnitude labels in table (check which is your star by position): " +
+                                     ", ".join(_same_mag))
                 return
             check_rows = self.results_tab_df_color[self.results_tab_df_color["label"] == (__label_prefix__ + check_star_name)]
             if check_rows["match_mag"].isna().all():
