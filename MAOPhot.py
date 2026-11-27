@@ -3460,7 +3460,8 @@ class MyGUI:
             # ----------------------------------------------------------------
             aux_columns = ["color", "JD", "KMAGS", "KMAGINS", "KREFMAG",
                            "VMAGINS", "Date-Obs", "KNAME", "AMASS",
-                           "coeff_val", "coeff_err", "coeff_text", "coeff_err_text"]
+                           "coeff_val", "coeff_err", "coeff_text", "coeff_err_text",
+                           "comp_chart"]
             result_aux_report = pd.DataFrame(columns=aux_columns)
             for filt in filters:
                 eqn_type, ci_f1, ci_f2, coeff_val, coeff_err, coeff_text, coeff_err_text = eqn_info[filt]
@@ -3478,6 +3479,11 @@ class MyGUI:
                     "coeff_err":      coeff_err,
                     "coeff_text":     coeff_text,
                     "coeff_err_text": coeff_err_text,
+                    # comp sequence of this filter's CSV (AAVSO chart ID or
+                    # catalog name); "" if the CSV predates the column
+                    "comp_chart":     (str(filter_data[filt]["comp_chart"].iloc[0])
+                                       if "comp_chart" in filter_data[filt] and len(filter_data[filt]) > 0
+                                       else ""),
                 }
 
             # ----------------------------------------------------------------
@@ -4249,6 +4255,21 @@ class MyGUI:
                 self.results_tab_df.drop(self.results_tab_df[(self.results_tab_df['label'] != "%") &
                                                         (~self.results_tab_df['label'].str.contains(r'^'+__label_prefix__, regex=True))].index, inplace=True)
 
+            # Remember where the comps came from, for the CHART field of the
+            # AAVSO reports: the AAVSO chart ID actually downloaded, or the
+            # catalog name (e.g. "APASS DR9") for a non-AAVSO sequence.
+            # Stored in the CSV so a report made later uses the catalog of
+            # THIS run, not whatever the catalog setting is at report time.
+            aavso_chart_id = None
+            if using_aavso_catalog:
+                try:
+                    if "Chart ID" in comparison_stars and len(comparison_stars) > 0:
+                        aavso_chart_id = str(comparison_stars["Chart ID"].iloc[0])
+                except Exception:
+                    aavso_chart_id = None
+            self.results_tab_df["comp_chart"] = self.chart_field_for_catalog(catalog_selection, aavso_chart_id)
+            self.console_msg("AAVSO report CHART field will be: " + self.results_tab_df["comp_chart"].iloc[0]
+                             if len(self.results_tab_df) > 0 else "AAVSO report CHART field: no rows")
 
             self.results_tab_df.to_csv(self.image_file + ".csv", index=False)
             self.console_msg("Photometry table saved to " + str(self.image_file + ".csv"))
@@ -4334,6 +4355,68 @@ class MyGUI:
     # Returns a list of label strings, one per input star (same order).
     #
     ############################################################################################
+
+    ############################################################################################
+    #
+    # chart_field_for_catalog / chart_field_for_report
+    #
+    # The CHART field of the AAVSO Extended Format names the comparison
+    # sequence. For an AAVSO sequence it is the VSP chart ID; for anything
+    # else the spec says: "If a non-AAVSO sequence was used, please describe
+    # it as clearly as possible. Limit: 20 characters."
+    #
+    #   AAVSO           -> chart ID downloaded (or the ChartID entry)
+    #   VizieR Catalog  -> "VizieR <id>", e.g. "VizieR II/336"
+    #   anything else   -> the catalog name, e.g. "APASS DR9", "APASS DR10"
+    #
+    # chart_field_for_catalog is used by Get Comparison Stars, which stores
+    # the result in the "comp_chart" column of <image>.csv.
+    # chart_field_for_report is used by the report writers: it takes the
+    # stored value, or falls back to the current settings for CSVs made
+    # before the column existed.
+    #
+    ############################################################################################
+
+    def chart_field_for_catalog(self, catalog_selection, aavso_chart_id=None):
+        catalog_selection = str(catalog_selection).strip()
+        if catalog_selection == "AAVSO":
+            chart = str(aavso_chart_id).strip() if aavso_chart_id else ""
+            if chart == "" or chart.lower() == "nan":
+                chart = self.vizier_catalog_entry.get().strip()
+        elif catalog_selection == "VizieR Catalog":
+            chart = "VizieR " + self.vizier_catalog_entry.get().strip()
+        else:
+            chart = catalog_selection
+        chart = chart.replace(",", " ").strip()[:20]   # comma is the report delimiter
+        return chart if chart != "" else "na"
+
+    # NOTES entry naming a non-AAVSO comp source, e.g. "|COMPS=APASS DR9 II/336",
+    # so a researcher can find the catalog behind MAOPhot-made labels such as
+    # 120B_7 (located by the KRA/KDEC entries). Empty for an AAVSO chart ID,
+    # which already identifies the sequence. Built from the CHART value.
+    def comps_note_for_chart(self, chart):
+        vizier_ids = {"APASS DR9": "II/336", "Gaia DR2": "I/345",
+                      "URAT1": "I/329", "USNO-B1.0": "I/284"}
+        chart = str(chart).strip()
+        if chart in vizier_ids:
+            comps = chart + " " + vizier_ids[chart]
+        elif chart == "APASS DR10" or chart.startswith("VizieR "):
+            comps = chart
+        else:
+            return ""   # AAVSO chart ID (or "na")
+        comps = comps.replace(",", " ").replace("|", " ").replace("=", " ")
+        return "|COMPS=" + comps
+
+    def chart_field_for_report(self, stored_value):
+        if stored_value is not None and not (isinstance(stored_value, float) and np.isnan(stored_value)):
+            chart = str(stored_value).replace(",", " ").strip()[:20]
+            if chart != "" and chart.lower() != "nan":
+                return chart
+        chart = self.chart_field_for_catalog(self.catalog_stringvar.get())
+        self.console_msg("CSV does not record the comp catalog (made before this version, or rerun "
+                         "Get Comparison Stars); CHART taken from current settings: " + chart,
+                         level=logging.WARNING)
+        return chart
 
     def assign_stable_catalog_labels(self, catalog_name, suffix_letter, ra_deg, dec_deg, v_mag):
         ra_deg = np.asarray(ra_deg, dtype=float)
@@ -6304,8 +6387,13 @@ class MyGUI:
                     kmag = str(round(check_IM, decimal_places)) #not same as KMAG in notes
                     amass = self.airmass_entry.get().strip() if len(self.airmass_entry.get()) > 0 else "na"
                     group = "na"
-                    chart = self.vizier_catalog_entry.get().strip()
-                    notes = self.object_notes_entry.get().strip()
+                    # CHART: comp sequence recorded by Get Comparison Stars
+                    # (AAVSO chart ID, or catalog name such as "APASS DR9")
+                    chart = self.chart_field_for_report(
+                        self.results_tab_df_color["comp_chart"].iloc[0]
+                        if "comp_chart" in self.results_tab_df_color and len(self.results_tab_df_color) > 0
+                        else None)
+                    notes = self.object_notes_entry.get().strip() + self.comps_note_for_chart(chart)
                     notes += "|CMAGINS=" + cmag + \
                             "|CRA=" + str(round(comp_star_ra, decimal_places_for_ra_dec)) +\
                             "|CDEC=" + str(round(comp_star_dec, decimal_places_for_ra_dec)) +\
@@ -6374,8 +6462,13 @@ class MyGUI:
                     kmag = str(round(ave_check_star_mag, decimal_places)) # same as KMAGSTD
                     amass = self.airmass_entry.get().strip() if len(self.airmass_entry.get()) > 0 else "na"
                     group = "na"
-                    chart = self.vizier_catalog_entry.get().strip()
-                    notes = self.object_notes_entry.get().strip()
+                    # CHART: comp sequence recorded by Get Comparison Stars
+                    # (AAVSO chart ID, or catalog name such as "APASS DR9")
+                    chart = self.chart_field_for_report(
+                        self.results_tab_df_color["comp_chart"].iloc[0]
+                        if "comp_chart" in self.results_tab_df_color and len(self.results_tab_df_color) > 0
+                        else None)
+                    notes = self.object_notes_entry.get().strip() + self.comps_note_for_chart(chart)
                     # Unknown def (ave DEC?) "|CDEC=" + str(round(ave_comp_dec, decimal_places))
                     # Unknown def (ave RA?)  "|CRA=" + str(round(ave_comp_ra, decimal_places)) 
                     # Unknown def (ENSTYPE)  "|ENSTYPE=1"
@@ -6669,8 +6762,10 @@ class MyGUI:
                              if isinstance(amass_val, (int, float, np.floating)) else "na")
 
                     group = "na"
-                    chart = self.vizier_catalog_entry.get().strip()
-                    notes = self.object_notes_entry.get().strip()
+                    # CHART for this filter, recorded per filter in the aux rows
+                    chart = self.chart_field_for_report(
+                        aux_row["comp_chart"].iloc[0] if "comp_chart" in aux_row else None)
+                    notes = self.object_notes_entry.get().strip() + self.comps_note_for_chart(chart)
                     notes += (
                         "|KMAGINS=" + str(round(float(aux_row["KMAGINS"].iloc[0]), decimal_places)) +
                         "|KMAGSTD=" + str(round(means_check[filt], decimal_places)) +
