@@ -6315,7 +6315,7 @@ class MyGUI:
     
                 f.write("#TYPE=Extended\n")
                 f.write("#OBSCODE="+self.aavso_obscode_entry.get()+"\n")
-                f.write("#SOFTWARE=Self-developed; " + self.program_full_name + "\n") 
+                f.write("#SOFTWARE=developed-by-FPIA; " + self.program_full_name + "\n") 
                 f.write("#DELIM=,\n")
                 f.write("#DATE=JD\n")
                 f.write("#OBSTYPE=CCD\n")
@@ -6346,7 +6346,7 @@ class MyGUI:
                     
                         #TYPE=EXTENDED
                         #OBSCODE=Zzzz
-                        #SOFTWARE=Self-developed; MAOPhot 1.3.0 using photutils.psf
+                        #SOFTWARE=developed-by-FPIA; MAOPhot 1.3.0 using photutils.psf
                         #DELIM=,
                         #DATE=JD
                         #OBSTYPE=CCD
@@ -6430,7 +6430,7 @@ class MyGUI:
                                 
                         #TYPE=Extended
                         #OBSCODE=Zzzz
-                        #SOFTWARE=Self-developed; MAOPhot 1.3.0 using photutils.psf 
+                        #SOFTWARE=developed-by-FPIA; MAOPhot 1.3.0 using photutils.psf 
                         #DELIM=,
                         #DATE=JD
                         #OBSTYPE=CCD
@@ -6595,7 +6595,7 @@ class MyGUI:
     #
     #     #TYPE=EXTENDED
     #     #OBSCODE=FPIA
-    #     #SOFTWARE=Self-developed; MAOPhot ...
+    #     #SOFTWARE=developed-by-FPIA; MAOPhot ...
     #     #DELIM=,
     #     #DATE=JD
     #     #OBSTYPE=CCD
