@@ -162,19 +162,21 @@ from astroquery.vizier import Vizier
 # that raises (connect timeout, SSL error, ...) or answers with no tables is
 # skipped.
 #
-# Reachability from MAO on 07 Nov 2026 (check_servers_1.py, cone search
-# around X Dra for II/336 APASS DR9 and I/345 Gaia DR2):
-#   vizier.idia.ac.za          South Africa  II/336 OK, I/345 OK
-#   vizier.cfa.harvard.edu     Harvard       II/336 NO TABLES, I/345 OK
-#   vizier.cds.unistra.fr      CDS primary   ConnectTimeout
+# Reachability from MAO on 28 Nov 2026 (check_servers_1.py, cone search
+# around X Dra for II/336 APASS DR9):
+#   vizier.cfa.harvard.edu     Harvard       OK (972 rows)
+#   vizier.idia.ac.za          South Africa  OK (972 rows)
+#   vizier.cds.unistra.fr      CDS primary   HTTPError (was ConnectTimeout 07 Nov)
 #   vizier.hia.nrc.ca          Canada        ConnectTimeout
 #   vizier.nao.ac.jp           Japan         ConnectTimeout
-#   vizier.ast.cam.ac.uk       Cambridge     SSLError
+#   vizier.ast.cam.ac.uk       Cambridge     ConnectionError
 #   www.ukirt.jach.hawaii.edu  Hawaii        ConnectionError
+# Harvard returned NO TABLES for II/336 on 07 Nov, so an empty II/336
+# result must fail over to the next server, not be read as "no comp stars".
 # CDS is kept last in the list so it is used again once it is reachable.
 __vizier_servers__ = [
-    "vizier.idia.ac.za",        # South Africa
     "vizier.cfa.harvard.edu",   # Harvard
+    "vizier.idia.ac.za",        # South Africa
     "vizier.cds.unistra.fr",    # CDS primary (Strasbourg)
 ]
 #
