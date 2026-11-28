@@ -5308,6 +5308,7 @@ class MyGUI:
                 settings_right_frame, self.catalog_stringvar, "AAVSO", "Gaia DR2", "APASS DR9", "APASS DR10")
             #, "URAT1", "USNO-B1.0", "VizieR Catalog") <--not supporting now
             catalog_dropdown.grid(row=row, column=2, sticky=tk.EW)
+            catalog_dropdown["menu"].entryconfigure(1, state="disabled")
             row += 1
 
             vizier_catalog_label = tk.Label(settings_right_frame, text="AAVSO ChartID:")
